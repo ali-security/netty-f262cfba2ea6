@@ -846,14 +846,21 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
             HttpUtil.setTransferEncodingChunked(message, false);
             return State.SKIP_CONTROL_CHARS;
         }
-        if (message.headers().contains(HttpHeaderNames.TRANSFER_ENCODING) &&
+        boolean hasTransferEncoding = message.headers().contains(HttpHeaderNames.TRANSFER_ENCODING);
+        if (hasTransferEncoding &&
                 message.protocolVersion() != HttpVersion.HTTP_1_1 &&
                 useRfc9112TransferEncoding) {
             // The Transfer-Encoding header is not permitted at all with HTTP protocols older than 1.1,
             // and such requests must be rejected.
             throw TRANSFER_ENCODING_NOT_ALLOWED;
         }
-        if (HttpUtil.isTransferEncodingChunked(message)) {
+        boolean isTransferEncodingChunked = HttpUtil.isTransferEncodingChunked(message);
+        // Unlike responses, requests without a final chunked coding cannot use connection close for framing.
+        // See https://datatracker.ietf.org/doc/html/rfc9112#section-6.3-4
+        if (hasTransferEncoding && !isTransferEncodingChunked && isDecodingRequest()) {
+            throw new IllegalArgumentException("The final transfer coding must be chunked for HTTP requests");
+        }
+        if (isTransferEncodingChunked) {
             this.chunked = true;
             // Validate that chunked is the last encoding. This must be checked for every protocol version, and
             // regardless of the RFC 9112 transfer-encoding setting: when the rejection of Transfer-Encoding on
@@ -863,18 +870,9 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
             //
             // Note we must use getAll(...) here and not valueCharSequenceIterator(...): the iterator walks the
             // hash bucket in reverse insertion order, so its last element is the *first* header line received.
-            List<String> transferEncodings = message.headers().getAll(HttpHeaderNames.TRANSFER_ENCODING);
-            if (!transferEncodings.isEmpty()) {
-                CharSequence v = transferEncodings.get(transferEncodings.size() - 1);
-                final int vLen = v.length();
-                final int chunkedValueLength = HttpHeaderValues.CHUNKED.length();
-                // We only need to validate if we have more then the chunked value length contained as otherwise
-                // we know it is only chunked.
-                if (vLen > chunkedValueLength && !AsciiString.regionMatches(v, true, vLen - chunkedValueLength,
-                        HttpHeaderValues.CHUNKED, 0, chunkedValueLength)) {
-                    throw new IllegalArgumentException(
-                            "chunked must be the last encoding present in the Transfer-Encoding header");
-                }
+            if (!isLastTransferEncodingChunked(headers.getAll(HttpHeaderNames.TRANSFER_ENCODING))) {
+                throw new IllegalArgumentException(
+                        "chunked must be the last encoding present in the Transfer-Encoding header");
             }
             if (message.protocolVersion() == HttpVersion.HTTP_1_1) {
                 if (!contentLengthFields.isEmpty()) {
@@ -887,6 +885,42 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
             return State.READ_FIXED_LENGTH_CONTENT;
         }
         return State.READ_VARIABLE_LENGTH_CONTENT;
+    }
+
+    private static boolean isLastTransferEncodingChunked(List<String> transferEncodingFields) {
+        boolean chunkedSeen = false;
+        boolean lastChunked = false;
+        int chunkedLength = HttpHeaderValues.CHUNKED.length();
+        for (int i = 0; i < transferEncodingFields.size(); ++i) {
+            String value = transferEncodingFields.get(i);
+            int start = 0;
+            while (start <= value.length()) {
+                int comma = value.indexOf(',', start);
+                int end = comma == -1 ? value.length() : comma;
+                while (start < end && (value.charAt(start) == ' ' || value.charAt(start) == '\t')) {
+                    ++start;
+                }
+                while (end > start && (value.charAt(end - 1) == ' ' || value.charAt(end - 1) == '\t')) {
+                    --end;
+                }
+                if (start < end) {
+                    lastChunked = end - start == chunkedLength &&
+                            HttpHeaderValues.CHUNKED.regionMatches(true, 0, value, start, chunkedLength);
+                    if (lastChunked) {
+                        if (chunkedSeen) {
+                            throw new IllegalArgumentException(
+                                    "chunked transfer coding must not be applied more than once");
+                        }
+                        chunkedSeen = true;
+                    }
+                }
+                if (comma == -1) {
+                    break;
+                }
+                start = comma + 1;
+            }
+        }
+        return lastChunked;
     }
 
     /**
