@@ -1343,6 +1343,12 @@
               <differences>
                 <item>
                   <ignore>true</ignore>
+                  <code>java.method.finalMethodAddedToNonFinalClass</code>
+                  <new>method void io.netty.handler.codec.http.HttpObjectDecoder::clearContentLength()</new>
+                  <justification>Added for RFC 9112 Transfer-Encoding/Content-Length handling (CVE-2026-42585).</justification>
+                </item>
+                <item>
+                  <ignore>true</ignore>
                   <code>java.field.constantValueChanged</code>
                   <classQualifiedName>io.netty.handler.codec.http2.Http2CodecUtil</classQualifiedName>
                   <field>CONTINUATION_FRAME_HEADER_LENGTH</field>
